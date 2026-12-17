@@ -1,0 +1,115 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isHouseholdMember(householdId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/households/$(householdId))
+        && request.auth.uid in get(/databases/$(database)/documents/households/$(householdId)).data.memberUids;
+    }
+
+    // Perfil individual do usuário
+    match /users/{uid} {
+      allow read, write: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Índice de lookup por código de convite (6 caracteres) sem expor listagem global
+    match /inviteCodes/{code} {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isSignedIn()
+        && code.size() == 6
+        && request.resource.data.householdId is string
+        && request.resource.data.householdId.size() > 0
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // Espaço do casal (household)
+    match /households/{householdId} {
+      allow get: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.memberUids == [request.auth.uid]
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.inviteCode is string
+        && request.resource.data.inviteCode.size() == 6;
+
+      // Permite membro editar nome OU novo parceiro adicionar apenas seu próprio UID em memberUids
+      allow update: if isSignedIn() && (
+        (
+          request.auth.uid in resource.data.memberUids
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.inviteCode == resource.data.inviteCode
+          && request.resource.data.memberUids == resource.data.memberUids
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+        )
+        || (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberUids'])
+          && request.resource.data.memberUids is list
+          && request.resource.data.memberUids.hasAll(resource.data.memberUids)
+          && request.auth.uid in request.resource.data.memberUids
+          && (
+            request.auth.uid in resource.data.memberUids
+            || request.resource.data.memberUids.size() == resource.data.memberUids.size() + 1
+          )
+          && request.resource.data.memberUids.size() <= 6
+        )
+      );
+
+      allow delete: if false;
+
+      // Subcoleções isoladas por householdId
+      match /environments/{envId} {
+        allow read, delete: if isHouseholdMember(householdId);
+        allow create, update: if isHouseholdMember(householdId)
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.order is number;
+      }
+
+      match /subcategories/{subId} {
+        allow read, delete: if isHouseholdMember(householdId);
+        allow create, update: if isHouseholdMember(householdId)
+          && request.resource.data.environmentId is string
+          && request.resource.data.environmentId.size() > 0
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.order is number;
+      }
+
+      match /items/{itemId} {
+        allow read, delete: if isHouseholdMember(householdId);
+        // Aceita imageUrl nulo, URL externa (https://...) ou Data URL Base64 comprimida (<= 450 KB)
+        allow create, update: if isHouseholdMember(householdId)
+          && request.resource.data.environmentId is string
+          && request.resource.data.environmentId.size() > 0
+          && request.resource.data.subcategoryId is string
+          && request.resource.data.subcategoryId.size() > 0
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.priceInCents is int
+          && request.resource.data.priceInCents >= 0
+          && request.resource.data.isPurchased is bool
+          && (
+            !('imageUrl' in request.resource.data)
+            || request.resource.data.imageUrl == null
+            || (request.resource.data.imageUrl is string && request.resource.data.imageUrl.size() <= 450000)
+          );
+      }
+    }
+
+    // Bloqueia qualquer outro caminho não mapeado
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
